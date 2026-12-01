@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video2transcript"
+version = "0.1.0"
+description = "Subtitle-first video transcription with local Whisper and Bilibili CDN fallback"
+requires-python = ">=3.10"
+dependencies = ["yt-dlp", "requests>=2.31", "faster-whisper>=1.1"]
+
+[project.scripts]
+video2transcript = "video2transcript:main"
+
+[tool.setuptools]
+py-modules = ["video2transcript"]

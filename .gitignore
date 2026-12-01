@@ -1,0 +1,11 @@
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
+*.m4a
+*.mp3
+*.wav
+*.webm
+*.mp4
+transcript*
