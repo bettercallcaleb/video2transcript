@@ -9,6 +9,9 @@ description = "Subtitle-first video transcription with local Whisper and Bilibil
 requires-python = ">=3.10"
 dependencies = ["yt-dlp", "requests>=2.31", "faster-whisper>=1.1"]
 
+[project.optional-dependencies]
+diarize = ["sherpa-onnx>=1.12,<2"]
+
 [project.scripts]
 video2transcript = "video2transcript:main"
 

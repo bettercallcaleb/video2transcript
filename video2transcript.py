@@ -250,6 +250,76 @@ def download_audio(url, info, folder):
             return path
     raise RuntimeError("No downloaded audio file")
 
+def speaker_turns(path, args):
+    try:
+        import sherpa_onnx as sherpa
+    except ImportError as exc:
+        raise RuntimeError("Install the optional diarization extra: pip install 'video2transcript[diarize]'") from exc
+    from faster_whisper.audio import decode_audio
+    root = args.diarization_models.expanduser()
+    segmentation = root / "sherpa-onnx-pyannote-segmentation-3-0" / "model.onnx"
+    embedding = root / "embedding.onnx"
+    if not segmentation.is_file() or not embedding.is_file():
+        raise RuntimeError(f"Diarization models missing in {root}; see README")
+    config = sherpa.OfflineSpeakerDiarizationConfig(
+        segmentation=sherpa.OfflineSpeakerSegmentationModelConfig(
+            pyannote=sherpa.OfflineSpeakerSegmentationPyannoteModelConfig(
+                model=str(segmentation), window_shift_ratio=0.1),
+            num_threads=4),
+        embedding=sherpa.SpeakerEmbeddingExtractorConfig(model=str(embedding), num_threads=4),
+        clustering=sherpa.FastClusteringConfig(num_clusters=args.num_speakers or -1,
+                                               threshold=args.speaker_threshold),
+        min_duration_on=0.3, min_duration_off=0.5)
+    if not config.validate():
+        raise RuntimeError("Invalid diarization configuration")
+    pipeline = sherpa.OfflineSpeakerDiarization(config)
+    log("Diarizing audio locally with sherpa-onnx")
+    audio = decode_audio(str(path), sampling_rate=pipeline.sample_rate)
+    result = pipeline.process(audio).sort_by_start_time()
+    labels = {}
+    turns = []
+    for turn in result:
+        label = labels.setdefault(turn.speaker, f"SPEAKER_{len(labels)+1:02d}")
+        turns.append({"start": float(turn.start), "end": float(turn.end), "speaker": label})
+    log(f"Diarization: {len(labels)} speakers, {len(turns)} turns")
+    if not turns:
+        raise RuntimeError("Diarization found no speakers")
+    if args.num_speakers is None and len(labels) > 20:
+        log("Warning: more than 20 speaker clusters; possible over-clustering. Verify the count or use --num-speakers.")
+    return turns
+
+def assign_speaker(start, end, turns):
+    if end <= start:
+        end = start + 0.001
+    overlaps = {}
+    for turn in turns:
+        overlap = min(end, turn["end"]) - max(start, turn["start"])
+        if overlap > 0:
+            label = turn["speaker"]
+            overlaps[label] = overlaps.get(label, 0) + overlap
+    if not overlaps:
+        return "UNKNOWN"
+    ranked = sorted(overlaps.items(), key=lambda item: (-item[1], item[0]))
+    if len(ranked) > 1 and ranked[1][1] >= ranked[0][1] * 0.85:
+        return "AMBIGUOUS"
+    return ranked[0][0]
+
+def split_speakers(row, words, turns):
+    if not words:
+        return [{**row, "speaker": assign_speaker(row["start"], row["end"], turns)}]
+    groups = []
+    for word in words:
+        start, end = word.start, word.end
+        if start is None or end is None:
+            return [{**row, "speaker": assign_speaker(row["start"], row["end"], turns)}]
+        label = assign_speaker(start, end, turns)
+        if groups and groups[-1]["speaker"] == label:
+            groups[-1]["end"] = max(groups[-1]["end"], end)
+            groups[-1]["text"] += word.word
+        else:
+            groups.append({"start": start, "end": end, "text": word.word, "speaker": label})
+    return [{**group, "text": group["text"].strip()} for group in groups if group["text"].strip()]
+
 def transcribe(path, args):
     import ctranslate2
     from faster_whisper import WhisperModel
@@ -259,14 +329,18 @@ def transcribe(path, args):
     compute = args.compute_type or ("float16" if device == "cuda" else "int8")
     log(f"Whisper model={args.model} device={device} compute={compute}")
     model = WhisperModel(args.model, device=device, compute_type=compute)
+    turns = speaker_turns(path, args) if args.diarize else []
+    extra = {"word_timestamps": True, "condition_on_previous_text": False,
+             "multilingual": args.language == "auto"} if args.diarize else {}
     segments, info = model.transcribe(str(path), language=None if args.language == "auto" else args.language,
-                                     beam_size=3, vad_filter=True)
+                                     beam_size=3, vad_filter=True, **extra)
     rows = []
     for segment in segments:
-        rows.append({"start": segment.start, "end": segment.end, "text": segment.text.strip()})
+        row = {"start": segment.start, "end": segment.end, "text": segment.text.strip()}
+        rows.extend(split_speakers(row, segment.words, turns) if args.diarize else [row])
         if len(rows) % 100 == 0:
             log(f"Transcribed through {stamp(segment.end)}")
-    return rows, f"whisper:{args.model}", info.language
+    return rows, f"whisper:{args.model}" + ("+sherpa-onnx" if args.diarize else ""), info.language, turns
 
 def atomic_write(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -290,40 +364,56 @@ def main(argv=None):
     parser.add_argument("--compute-type")
     parser.add_argument("--force-asr", action="store_true")
     parser.add_argument("--format", choices=["txt", "json"], default="txt")
+    parser.add_argument("--diarize", action="store_true", help="Identify anonymous speaker turns locally; uses ASR even if captions exist")
+    parser.add_argument("--num-speakers", type=int, help="Known speaker count; default auto")
+    parser.add_argument("--speaker-threshold", type=float, default=0.9)
+    parser.add_argument("--diarization-models", type=Path, default=Path.home() / ".cache/video2transcript/diarization")
     args = parser.parse_args(argv)
+    if args.num_speakers is not None and (not args.diarize or args.num_speakers < 1):
+        parser.error("--num-speakers requires --diarize and a positive count")
+    if not 0 < args.speaker_threshold <= 2:
+        parser.error("--speaker-threshold must be in (0, 2]")
     try:
         source = Path(args.source).expanduser()
         rows = origin = None
+        turns = []
         language = args.language
         with tempfile.TemporaryDirectory(prefix="video2transcript-") as tmp:
             if source.is_file():
                 title, identifier = source.stem, source.stem
-                rows, origin, language = transcribe(source, args)
+                rows, origin, language, turns = transcribe(source, args)
             elif urlparse(args.source).scheme in {"http", "https"}:
                 with yt_dlp.YoutubeDL(options()) as ydl:
                     info = ydl.extract_info(args.source, download=False)
                 if info.get("_type") in {"playlist", "multi_video"}:
                     raise ValueError("Please provide a single video URL")
                 title, identifier = info.get("title", "Video"), info.get("id", "transcript")
-                if not args.force_asr and language != "auto":
+                if not args.force_asr and not args.diarize and language != "auto":
                     rows, origin = choose_subtitles(info, language)
                 if not rows:
-                    log("No usable captions; downloading audio")
+                    log("Downloading audio for diarization" if args.diarize else "No usable captions; downloading audio")
                     audio = download_audio(args.source, info, Path(tmp))
-                    rows, origin, language = transcribe(audio, args)
+                    rows, origin, language, turns = transcribe(audio, args)
             else:
                 raise ValueError("Expected a public video URL or existing local file")
         if not rows:
             raise RuntimeError("No speech or captions found")
         safe_id = re.sub(r"[^a-zA-Z0-9._-]", "_", str(identifier)).strip(".") or "transcript"
         output = args.output or Path(f"{safe_id}.{args.format}")
+        speaker_count = len({turn["speaker"] for turn in turns})
+        warning = "Possible over-clustering; verify speaker count" if args.diarize and args.num_speakers is None and speaker_count > 20 else None
         if args.format == "json":
             content = json.dumps({"title": title, "source": args.source, "method": origin,
-                                  "language": language, "segments": rows},
+                                  "language": language, "segments": rows,
+                                  **({"speaker_turns": turns, "speaker_count": speaker_count, "diarization_warning": warning} if args.diarize else {})},
                                  ensure_ascii=False, indent=2) + "\n"
         else:
             content = f"# {title}\n# Method: {origin} | Language: {language}\n\n"
-            content += "".join(f"[{stamp(x['start'])} - {stamp(x['end'])}] {x['text']}\n" for x in rows)
+            if warning:
+                content += f"# Warning: {warning}\n\n"
+            content += "".join(f"[{stamp(x['start'])} - {stamp(x['end'])}] "
+                               + (f"{x['speaker']}: " if "speaker" in x else "")
+                               + x["text"] + "\n" for x in rows)
         atomic_write(output, content)
         log(f"Saved {len(rows)} segments to {output}")
         return 0

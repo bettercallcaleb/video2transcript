@@ -3,8 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
+from types import SimpleNamespace
 
-from video2transcript import download_ranges, atomic_write, bili_audio_urls, bili_identity, parse_subtitles, stamp
+from video2transcript import assign_speaker, split_speakers, download_ranges, atomic_write, bili_audio_urls, bili_identity, parse_subtitles, stamp
 
 class Tests(unittest.TestCase):
     def test_bili(self):
@@ -52,6 +53,24 @@ class Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaisesRegex(ValueError, "Incomplete"):
                 download_ranges(session, "https://example.test/media", Path(root) / "audio", {}, 4)
+
+    def test_speaker_assignment(self):
+        turns = [{"start": 0, "end": 1, "speaker": "A"},
+                 {"start": 1, "end": 2, "speaker": "B"}]
+        self.assertEqual(assign_speaker(0.1, 0.5, turns), "A")
+        self.assertEqual(assign_speaker(0.8, 1.2, turns), "AMBIGUOUS")
+        self.assertEqual(assign_speaker(3, 4, turns), "UNKNOWN")
+
+    def test_split_speakers(self):
+        turns = [{"start": 0, "end": 1, "speaker": "A"},
+                 {"start": 1, "end": 2, "speaker": "B"}]
+        words = [SimpleNamespace(start=0.1, end=0.5, word=" Hello"),
+                 SimpleNamespace(start=0.5, end=0.9, word=" there"),
+                 SimpleNamespace(start=1.1, end=1.5, word=" Hi")]
+        row = {"start": 0, "end": 2, "text": "Hello there Hi"}
+        result = split_speakers(row, words, turns)
+        self.assertEqual([(r["speaker"], r["text"]) for r in result],
+                         [("A", "Hello there"), ("B", "Hi")])
 
     def test_json(self):
         rows = parse_subtitles(json.dumps({"body": [{"from": 1, "to": 2, "content": "你好"}]}), "json")
