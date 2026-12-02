@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from video2transcript import atomic_write, bili_audio_urls, bili_identity, parse_subtitles, stamp
+from video2transcript import download_ranges, atomic_write, bili_audio_urls, bili_identity, parse_subtitles, stamp
 
 class Tests(unittest.TestCase):
     def test_bili(self):
@@ -20,6 +20,38 @@ class Tests(unittest.TestCase):
             {"bandwidth": 1, "baseUrl": "https://a.test/1", "backupUrl": ["https://b.test/1"]}]}}}
         session.get.side_effect = [view, play]
         self.assertEqual(list(bili_audio_urls("BV123", 1, session)), ["https://a.test/1", "https://b.test/1"])
+
+    def test_range_download(self):
+        session = Mock()
+        def get(url, **kwargs):
+            start, end = map(int, kwargs["headers"]["Range"][6:].split("-"))
+            end = min(end, 9)
+            response = Mock()
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            response.status_code = 206
+            response.headers = {"Content-Range": f"bytes {start}-{end}/10"}
+            response.iter_content.return_value = [b"0123456789"[start:end+1]]
+            return response
+        session.get.side_effect = get
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "audio.m4a"
+            download_ranges(session, "https://example.test/media", path, {}, 4)
+            self.assertEqual(path.read_bytes(), b"0123456789")
+            self.assertEqual(session.get.call_count, 3)
+
+    def test_truncated_range(self):
+        session = Mock()
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.status_code = 206
+        response.headers = {"Content-Range": "bytes 0-3/4"}
+        response.iter_content.return_value = [b"12"]
+        session.get.return_value = response
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                download_ranges(session, "https://example.test/media", Path(root) / "audio", {}, 4)
 
     def test_json(self):
         rows = parse_subtitles(json.dumps({"body": [{"from": 1, "to": 2, "content": "你好"}]}), "json")

@@ -156,22 +156,81 @@ def validate_audio(path, expected=None):
         raise ValueError("Audio appears incomplete")
     return actual
 
-def download_bili(identity, folder, expected):
+def download_ranges(session, url, destination, headers, chunk_size=4 * 1024 * 1024):
+    offset, total = 0, None
+    with destination.open("wb") as f:
+        while total is None or offset < total:
+            end = offset + chunk_size - 1
+            if total is not None:
+                end = min(end, total - 1)
+            request_headers = {**headers, "Range": f"bytes={offset}-{end}",
+                               "Accept-Encoding": "identity"}
+            with session.get(url, headers=request_headers, stream=True, timeout=(10, 30)) as response:
+                response.raise_for_status()
+                if response.status_code == 206:
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",
+                                         response.headers.get("Content-Range", ""))
+                    if not match:
+                        raise ValueError("Invalid Content-Range")
+                    start, last, size = map(int, match.groups())
+                    if start != offset or last != min(end, size - 1) or size <= last or (
+                        total is not None and total != size
+                    ):
+                        raise ValueError("Unexpected Content-Range")
+                    total = size
+                    expected_bytes = last - start + 1
+                elif response.status_code == 200 and offset == 0:
+                    expected_bytes = int(response.headers.get("Content-Length") or 0)
+                    total = expected_bytes or None
+                else:
+                    raise ValueError(f"Unexpected HTTP status {response.status_code}")
+                count = 0
+                for chunk in response.iter_content(256 * 1024):
+                    f.write(chunk)
+                    count += len(chunk)
+                if expected_bytes and count != expected_bytes:
+                    raise ValueError("Incomplete media response")
+                if not count:
+                    raise ValueError("Empty media response")
+                offset += count
+                if response.status_code == 200:
+                    break
+    if total is not None and offset != total:
+        raise ValueError("Incomplete media download")
+
+def download_bili(identity, folder, expected, info):
     destination = folder / "audio.m4a"
+    seen = set()
+    formats = sorted(
+        (f for f in info.get("formats", []) if f.get("vcodec") == "none"
+         and f.get("acodec") != "none" and f.get("url", "").startswith("https://")),
+        key=lambda f: f.get("abr") or f.get("tbr") or 0, reverse=True)
     with requests.Session() as session:
-        for url in bili_audio_urls(*identity, session):
+        def attempt(url, headers):
+            if url in seen:
+                return None
+            seen.add(url)
             try:
-                with session.get(url, headers=HEADERS, stream=True, timeout=(10, 30)) as response:
-                    response.raise_for_status()
-                    with destination.open("wb") as f:
-                        for chunk in response.iter_content(256 * 1024):
-                            f.write(chunk)
+                download_ranges(session, url, destination, headers)
                 validate_audio(destination, expected)
-                log(f"Audio downloaded from {urlparse(url).hostname}")
+                log(f"Audio downloaded from {urlparse(url).hostname} ({destination.stat().st_size} bytes)")
                 return destination
             except Exception as exc:
                 destination.unlink(missing_ok=True)
-                log(f"CDN {urlparse(url).hostname} failed: {type(exc).__name__}")
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                log(f"CDN {urlparse(url).hostname} failed: {type(exc).__name__}"
+                    + (f" HTTP {status}" if status else ""))
+
+        for fmt in formats:
+            headers = {**HEADERS, **(info.get("http_headers") or {}),
+                       **(fmt.get("http_headers") or {})}
+            result = attempt(fmt["url"], headers)
+            if result:
+                return result
+        for url in bili_audio_urls(*identity, session):
+            result = attempt(url, {**HEADERS, **(info.get("http_headers") or {})})
+            if result:
+                return result
     raise RuntimeError("All Bilibili audio CDN candidates failed")
 
 def download_audio(url, info, folder):
@@ -179,7 +238,7 @@ def download_audio(url, info, folder):
     expected = info.get("duration")
     if identity:
         try:
-            return download_bili(identity, folder, expected)
+            return download_bili(identity, folder, expected, info)
         except Exception as exc:
             log(f"Bilibili direct download failed: {type(exc).__name__}; trying yt-dlp")
     with yt_dlp.YoutubeDL({**options(), "format": "bestaudio/best",

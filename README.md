@@ -1,6 +1,6 @@
 # video2transcript
 
-Turn a public video URL into a timestamped transcript. Use existing captions when available; otherwise download the audio and transcribe it locally with faster-whisper. Includes a Bilibili-specific fallback across advertised audio CDNs when the primary CDN fails.
+Turn a public video URL into a timestamped transcript. Use existing captions when available; otherwise download the audio and transcribe it locally with faster-whisper. For Bilibili, prefers extractor-provided audio URLs and downloads using bounded HTTP byte ranges with Content-Range and length validation, falling back across advertised audio CDNs when needed.
 
 ## Install
 
