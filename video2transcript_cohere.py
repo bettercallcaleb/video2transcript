@@ -10,6 +10,8 @@ MODELS = {
     "cohere": ("CohereLabs/cohere-transcribe-2.0", "2562dea0dd1c526a942d5e5c2b53a2af53d8b401"),
     "nano": ("CohereLabs/cohere-transcribe-2.0-nano", "f99c59783033a47d6258fc658ed64b6e5be9c2de"),
 }
+QWEN_MODEL = ("Qwen/Qwen3-ASR-1.7B", "7278e1e70fe206f11671096ffdd38061171dd6e5")
+ASR_MODELS = {**MODELS, "qwen": QWEN_MODEL}
 LANGUAGES = {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}
 
 def write_json(path, value):
@@ -21,7 +23,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("audio")
     parser.add_argument("output", type=Path)
-    parser.add_argument("--backend", choices=MODELS, required=True)
+    parser.add_argument("--backend", choices=ASR_MODELS, required=True)
     parser.add_argument("--language", default="zh")
     parser.add_argument("--gpu-index", type=int, default=0)
     parser.add_argument("--word-timestamps", action="store_true")
@@ -29,14 +31,16 @@ def main():
     args = parser.parse_args()
     import torch
     from faster_whisper.audio import decode_audio
-    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
     if not torch.cuda.is_available() or args.gpu_index >= torch.cuda.device_count() or args.gpu_index < 0:
         raise RuntimeError("Requested CUDA device unavailable")
     device = torch.device("cuda", args.gpu_index)
     audio = decode_audio(args.audio, sampling_rate=16000)
-    model_id, revision = MODELS[args.backend]
+    model_id, revision = ASR_MODELS[args.backend]
+    is_qwen = args.backend == "qwen"
+    if is_qwen and (args.language != "zh" or args.word_timestamps):
+        raise ValueError("Qwen backend currently supports Chinese without word alignment")
     signature = {"audio_sha256": hashlib.sha256(audio.tobytes()).hexdigest(), "model": model_id, "revision": revision,
-                 "language": args.language, "chunk_seconds": 30, "dtype": "float16", "word_timestamps": args.word_timestamps}
+                 "language": args.language, "chunk_seconds": 30, "dtype": "bfloat16" if is_qwen else "float16", "word_timestamps": args.word_timestamps}
     total = (len(audio) + 479999) // 480000
     rows = {}
     journal = None
@@ -64,19 +68,31 @@ def main():
     status("loading")
     try:
         if len(rows) != total:
-            processor = AutoProcessor.from_pretrained(model_id, revision=revision)
-            model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id, revision=revision, torch_dtype=torch.float16).to(device).eval()
-            print(f"{model_id} {torch.cuda.get_device_name(device)} FP16", file=sys.stderr, flush=True)
+            if is_qwen:
+                from huggingface_hub import snapshot_download
+                from qwen_asr import Qwen3ASRModel
+                snapshot = snapshot_download(model_id, revision=revision)
+                model = Qwen3ASRModel.from_pretrained(snapshot, dtype=torch.bfloat16, device_map=str(device),
+                                                       max_inference_batch_size=1, max_new_tokens=1024)
+            else:
+                from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+                processor = AutoProcessor.from_pretrained(model_id, revision=revision)
+                model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id, revision=revision, torch_dtype=torch.float16).to(device).eval()
+            print(f"{model_id} {torch.cuda.get_device_name(device)} {'BF16' if is_qwen else 'FP16'}", file=sys.stderr, flush=True)
             for i, off in enumerate(range(0, len(audio), 480000)):
                 if i in rows:
                     continue
                 chunk = audio[off:off + 480000]
                 start, end = off / 16000, (off + len(chunk)) / 16000
                 with torch.inference_mode():
-                    inputs = processor.apply_transcription_request(chunk, language=args.language).to(device, dtype=model.dtype)
-                    generated = model.generate(**inputs, **({"return_alignment_logits": True} if args.word_timestamps else {}))
-                    tokens = generated.sequences if args.word_timestamps else generated
-                    text = processor.decode(tokens, skip_special_tokens=True, audio_chunk_index=inputs["audio_chunk_index"])[0].strip()
+                    if is_qwen:
+                        result = model.transcribe(audio=(chunk, 16000), language="Chinese")
+                        text = result[0].text.strip() if result else ""
+                    else:
+                        inputs = processor.apply_transcription_request(chunk, language=args.language).to(device, dtype=model.dtype)
+                        generated = model.generate(**inputs, **({"return_alignment_logits": True} if args.word_timestamps else {}))
+                        tokens = generated.sequences if args.word_timestamps else generated
+                        text = processor.decode(tokens, skip_special_tokens=True, audio_chunk_index=inputs["audio_chunk_index"])[0].strip()
                     row = {"chunk": i, "start": start, "end": end, "text": text, "timestamp_precision": "chunk"}
                     if args.word_timestamps and text:
                         aligned = processor.align_word_timestamps([text], generated.alignment_logits, inputs["attention_mask"], language=args.language)[0]
@@ -90,7 +106,7 @@ def main():
                         os.fsync(f.fileno())
                 rows[i] = row
                 status("transcribing")
-                print(f"Cohere {len(rows)}/{total} chunks ({end:.1f}s)", file=sys.stderr, flush=True)
+                print(f"{args.backend} {len(rows)}/{total} chunks ({end:.1f}s)", file=sys.stderr, flush=True)
         write_json(args.output, [{k: v for k, v in rows[i].items() if k != "chunk"} for i in sorted(rows) if rows[i]["text"]])
         status("complete")
     except BaseException:

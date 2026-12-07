@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import requests
 import yt_dlp
 
-from video2transcript_cohere import LANGUAGES, MODELS
+from video2transcript_cohere import LANGUAGES, MODELS, ASR_MODELS
 
 HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}
 MEDIA_EXTS = {".m4a", ".mp3", ".webm", ".wav", ".mp4", ".ogg", ".opus", ".flac", ".mkv", ".aac"}
@@ -353,31 +353,50 @@ def cohere_runtime():
     return Path(os.environ.get("VIDEO2TRANSCRIPT_COHERE_PYTHON",
                                str(Path.home() / ".local/share/video2transcript/cohere-581cb557/bin/python"))).expanduser()
 
-def select_backend(args, cuda_available, runtime_available):
+def qwen_runtime():
+    return Path(os.environ.get("VIDEO2TRANSCRIPT_QWEN_PYTHON",
+                               str(Path.home() / ".local/share/video2transcript/qwen-0.0.6/bin/python"))).expanduser()
+
+def select_backend(args, cuda_available, runtime_available, qwen_available=False):
     compatible = cuda_available and args.device != "cpu" and args.language in LANGUAGES and not args.diarize and not args.compute_type
+    qwen_compatible = compatible and args.language == "zh" and not args.model and not getattr(args, "word_timestamps", False)
     if args.backend == "whisper":
         return "whisper"
+    if args.backend == "qwen":
+        if not qwen_compatible:
+            raise ValueError("Qwen requires CUDA, Chinese, BF16, and no Whisper model, diarization or word alignment")
+        if not qwen_available:
+            raise RuntimeError("Qwen runtime missing; run setup-qwen.sh")
+        return "qwen"
     if args.backend in MODELS:
         if not compatible or args.model:
             raise ValueError("Cohere requires CUDA, a supported explicit language, FP16, and no Whisper model or diarization option")
         if not runtime_available:
             raise RuntimeError("Cohere runtime missing; install it as described in README")
         return args.backend
+    if qwen_compatible and qwen_available and not getattr(args, "checkpoint_dir", None):
+        return "qwen"
     if compatible and runtime_available and not args.model:
         return "cohere"
     return "whisper"
 
 def transcribe(path, args):
     import ctranslate2
-    runtime = cohere_runtime()
-    backend = select_backend(args, ctranslate2.get_cuda_device_count() > 0, runtime.is_file())
+    count = ctranslate2.get_cuda_device_count()
+    cohere = cohere_runtime()
+    qwen = qwen_runtime()
+    backend = select_backend(args, count > 0, cohere.is_file(), qwen.is_file())
+    runtime = qwen if backend == "qwen" else cohere
+    if args.gpu_index is None:
+        args.gpu_index = 1 if backend == "qwen" and count > 1 else 0
+    log(f"ASR backend={backend} gpu-index={args.gpu_index}")
     if backend == "whisper":
         if args.backend == "auto" and not args.model:
             log("Auto backend selected Whisper (Cohere requires installed CUDA runtime, supported language and no diarization)")
         if args.word_timestamps or args.checkpoint_dir:
             raise ValueError("--word-timestamps and --checkpoint-dir require the Cohere backend")
         return transcribe_whisper(path, args)
-    with tempfile.TemporaryDirectory(prefix="video2transcript-cohere-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="video2transcript-asr-") as tmp:
         output = Path(tmp) / "rows.json"
         cmd = [str(runtime), str(Path(__file__).with_name("video2transcript_cohere.py")), str(path), str(output),
                "--backend", backend, "--language", args.language, "--gpu-index", str(args.gpu_index)]
@@ -387,7 +406,7 @@ def transcribe(path, args):
             cmd.extend(["--checkpoint-dir", str(args.checkpoint_dir)])
         subprocess.run(cmd, check=True)
         rows = json.loads(output.read_text())
-    return rows, MODELS[backend][0] + "@" + MODELS[backend][1], args.language, []
+    return rows, ASR_MODELS[backend][0] + "@" + ASR_MODELS[backend][1], args.language, []
 
 def atomic_write(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -406,11 +425,11 @@ def main(argv=None):
     parser.add_argument("source", help="Public HTTP(S) video URL or local media file")
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument("-l", "--language", default="zh", help="Language code or auto")
-    parser.add_argument("--backend", choices=["auto", "cohere", "nano", "whisper"], default="auto")
+    parser.add_argument("--backend", choices=["auto", "qwen", "cohere", "nano", "whisper"], default="auto")
     parser.add_argument("--model", help="Whisper model; selects Whisper in auto mode")
-    parser.add_argument("--gpu-index", type=int, default=0, help="CUDA device index (after CUDA_VISIBLE_DEVICES)")
+    parser.add_argument("--gpu-index", type=int, default=None, help="CUDA device index; auto uses index 1 for Qwen on multi-GPU systems, otherwise 0")
     parser.add_argument("--word-timestamps", action="store_true", help="Cohere native word/character alignment in JSON")
-    parser.add_argument("--checkpoint-dir", type=Path, help="Persistent Cohere progress and resumable chunks")
+    parser.add_argument("--checkpoint-dir", type=Path, help="Persistent Qwen (explicit backend) or Cohere progress and resumable chunks")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--compute-type")
     parser.add_argument("--force-asr", action="store_true")
@@ -420,7 +439,7 @@ def main(argv=None):
     parser.add_argument("--speaker-threshold", type=float, default=0.9)
     parser.add_argument("--diarization-models", type=Path, default=Path.home() / ".cache/video2transcript/diarization")
     args = parser.parse_args(argv)
-    if args.gpu_index < 0:
+    if args.gpu_index is not None and args.gpu_index < 0:
         parser.error("--gpu-index must be non-negative")
     if args.num_speakers is not None and (not args.diarize or args.num_speakers < 1):
         parser.error("--num-speakers requires --diarize and a positive count")

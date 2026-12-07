@@ -27,6 +27,31 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             select_backend(args, True, True)
 
+    def test_qwen_selection(self):
+        args = SimpleNamespace(backend="auto", device="auto", language="zh", diarize=False, compute_type=None, model=None, word_timestamps=False, checkpoint_dir=None)
+        self.assertEqual(select_backend(args, True, True, True), "qwen")
+        self.assertEqual(select_backend(args, True, False, True), "qwen")
+        self.assertEqual(select_backend(args, True, True, False), "cohere")
+        args.language = "en"
+        self.assertEqual(select_backend(args, True, True, True), "cohere")
+        args.language = "zh"
+        args.word_timestamps = True
+        self.assertEqual(select_backend(args, True, True, True), "cohere")
+        args.word_timestamps = False
+        args.checkpoint_dir = Path("old-checkpoint")
+        self.assertEqual(select_backend(args, True, True, True), "cohere")
+        args.backend = "qwen"
+        self.assertEqual(select_backend(args, True, True, True), "qwen")
+        with self.assertRaises(RuntimeError):
+            select_backend(args, True, True, False)
+        args.word_timestamps = True
+        with self.assertRaises(ValueError):
+            select_backend(args, True, True, True)
+        args.word_timestamps = False
+        args.device = "cpu"
+        with self.assertRaises(ValueError):
+            select_backend(args, True, True, True)
+
     def test_bili(self):
         info = {"webpage_url": "https://www.bilibili.com/video/BV123?p=2"}
         self.assertEqual(bili_identity("", info), ("BV123", 2))

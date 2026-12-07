@@ -9,3 +9,5 @@ dist/
 *.webm
 *.mp4
 transcript*
+
+runs/

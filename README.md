@@ -1,6 +1,6 @@
 # video2transcript
 
-Turn a public video URL into a timestamped transcript. Use existing captions when available; otherwise download the audio and transcribe it locally with Cohere Transcribe 2.0 or faster-whisper. For Bilibili, prefers extractor-provided audio URLs and downloads using bounded HTTP byte ranges with Content-Range and length validation, falling back across advertised audio CDNs when needed.
+Turn a public video URL into a timestamped transcript. Use existing captions when available; otherwise download the audio and transcribe it locally with Qwen3-ASR-1.7B, Cohere Transcribe 2.0 or faster-whisper. For Bilibili, prefers extractor-provided audio URLs and downloads using bounded HTTP byte ranges with Content-Range and length validation, falling back across advertised audio CDNs when needed.
 
 ## Install
 
@@ -20,7 +20,23 @@ video2transcript "VIDEO_URL" --format json -o transcript.json
 video2transcript "VIDEO_URL" --force-asr --model large-v3
 ```
 
-Defaults: captions first, Chinese, Cohere Transcribe 2.0 (FP16) on CUDA with the isolated runtime installed. Otherwise auto mode selects Whisper Small and logs the selection. Explicit `--backend cohere` or `--backend nano` fails clearly if unavailable. The first use downloads pinned Cohere weights. Runtime inference errors do not silently switch models.
+Defaults: captions first, Chinese, Qwen3-ASR-1.7B (BF16) when its isolated CUDA runtime is installed. Otherwise auto mode selects Cohere for supported languages when available, then Whisper Small. English uses Cohere when available. The selected ASR backend and GPU are logged. Explicit backends fail clearly if unavailable; inference errors never silently switch models.
+
+### Qwen runtime (Chinese)
+
+Install the CLI first, with a compatible CUDA-enabled PyTorch and faster-whisper in the parent Python environment:
+
+```bash
+git clone https://github.com/bettercallcaleb/video2transcript.git
+cd video2transcript
+pip install -e .
+PYTHON=python ./setup-qwen.sh
+video2transcript "VIDEO_URL" -l zh
+video2transcript "VIDEO_URL" --backend qwen --gpu-index 0
+video2transcript "VIDEO_URL" --backend qwen --checkpoint-dir runs/recording
+```
+
+Qwen uses a pinned model revision, BF16 and 30-second chunks. First use downloads the pinned weights; cached weights work offline for local files. The isolated runtime pins qwen-asr 0.0.6 and Transformers 4.57.6, and saves the resolved dependencies. Set `VIDEO2TRANSCRIPT_QWEN_PYTHON` to override its interpreter. By default Qwen selects CUDA index 1 when at least two GPUs are visible (useful for reserving GPU 0), otherwise index 0. Override with `--gpu-index`; other backends retain index 0. Qwen currently supports Chinese only in this CLI and does not provide word alignment or diarization. Use explicit `--backend qwen` for resumable Qwen checkpoints; automatic checkpoint requests retain Cohere for backward compatibility.
 
 ### Cohere runtime
 
@@ -43,7 +59,7 @@ video2transcript recording.wav --word-timestamps --format json -o aligned.json
 video2transcript recording.wav --checkpoint-dir runs/recording -o transcript.txt
 ```
 
-Cohere uses 30-second audio chunks and preserves decoded text. Ordinary output timestamps are chunk ranges, not speech boundaries. The optional JSON word/character alignment uses the native alignment heads and records unaligned words and alignment errors. The text output does not include word-level alignment. A checkpoint directory retains a manifest, per-chunk JSONL and progress status; rerunning the same command resumes completed chunks without re-inference. Use distinct directories for different recordings/configurations, and do not run two writers against one checkpoint.
+Cohere and Qwen use 30-second audio chunks and preserves decoded text. Ordinary output timestamps are chunk ranges, not speech boundaries. Cohere’s optional JSON word/character alignment uses the native alignment heads and records unaligned words and alignment errors. The text output does not include word-level alignment. A checkpoint directory retains a manifest, per-chunk JSONL and progress status; rerunning the same command resumes completed chunks without re-inference. Use distinct directories for different recordings/configurations, and do not run two writers against one checkpoint.
 
 Explicit Whisper model, CPU, auto language detection, custom compute precision and diarization select Whisper in auto mode. Whisper defaults to Small, FP16 on CUDA or INT8 on CPU. GPU index is relative to CUDA_VISIBLE_DEVICES. Explicit Cohere supports ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh. Fine-grained speaker attribution remains Whisper-only.
 
