@@ -5,9 +5,28 @@ from pathlib import Path
 from unittest.mock import Mock
 from types import SimpleNamespace
 
-from video2transcript import assign_speaker, split_speakers, download_ranges, atomic_write, bili_audio_urls, bili_identity, parse_subtitles, stamp
+from video2transcript import select_backend, assign_speaker, split_speakers, download_ranges, atomic_write, bili_audio_urls, bili_identity, parse_subtitles, stamp
 
 class Tests(unittest.TestCase):
+    def test_backend_selection(self):
+        args = SimpleNamespace(backend="auto", device="auto", language="zh", diarize=False, compute_type=None, model=None)
+        self.assertEqual(select_backend(args, True, True), "cohere")
+        self.assertEqual(select_backend(args, False, True), "whisper")
+        self.assertEqual(select_backend(args, True, False), "whisper")
+        args.model = "large-v3"
+        self.assertEqual(select_backend(args, True, True), "whisper")
+        args.model = None
+        args.diarize = True
+        self.assertEqual(select_backend(args, True, True), "whisper")
+        args.diarize = False
+        args.backend = "nano"
+        self.assertEqual(select_backend(args, True, True), "nano")
+        with self.assertRaises(RuntimeError):
+            select_backend(args, True, False)
+        args.language = "auto"
+        with self.assertRaises(ValueError):
+            select_backend(args, True, True)
+
     def test_bili(self):
         info = {"webpage_url": "https://www.bilibili.com/video/BV123?p=2"}
         self.assertEqual(bili_identity("", info), ("BV123", 2))

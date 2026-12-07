@@ -3,6 +3,7 @@ import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,8 @@ from urllib.parse import urlparse
 
 import requests
 import yt_dlp
+
+from video2transcript_cohere import LANGUAGES, MODELS
 
 HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}
 MEDIA_EXTS = {".m4a", ".mp3", ".webm", ".wav", ".mp4", ".ogg", ".opus", ".flac", ".mkv", ".aac"}
@@ -69,10 +72,14 @@ def parse_subtitles(raw, ext):
     return result
 
 def options():
-    return {"quiet": True, "no_warnings": True, "noplaylist": True,
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
             "socket_timeout": 15, "retries": 1}
+    if shutil.which("node"):
+        opts["js_runtimes"] = {"node": {}}
+    return opts
 
 def choose_subtitles(info, language):
+    language = language.lower()
     for group in ("subtitles", "automatic_captions"):
         tracks = info.get(group) or {}
         for key, formats in tracks.items():
@@ -320,15 +327,15 @@ def split_speakers(row, words, turns):
             groups.append({"start": start, "end": end, "text": word.word, "speaker": label})
     return [{**group, "text": group["text"].strip()} for group in groups if group["text"].strip()]
 
-def transcribe(path, args):
+def transcribe_whisper(path, args):
     import ctranslate2
     from faster_whisper import WhisperModel
     device = args.device
     if device == "auto":
         device = "cuda" if ctranslate2.get_cuda_device_count() else "cpu"
     compute = args.compute_type or ("float16" if device == "cuda" else "int8")
-    log(f"Whisper model={args.model} device={device} compute={compute}")
-    model = WhisperModel(args.model, device=device, compute_type=compute)
+    log(f"Whisper model={args.model or 'small'} device={device} compute={compute}")
+    model = WhisperModel(args.model or "small", device=device, device_index=args.gpu_index, compute_type=compute)
     turns = speaker_turns(path, args) if args.diarize else []
     extra = {"word_timestamps": True, "condition_on_previous_text": False,
              "multilingual": args.language == "auto"} if args.diarize else {}
@@ -340,7 +347,47 @@ def transcribe(path, args):
         rows.extend(split_speakers(row, segment.words, turns) if args.diarize else [row])
         if len(rows) % 100 == 0:
             log(f"Transcribed through {stamp(segment.end)}")
-    return rows, f"whisper:{args.model}" + ("+sherpa-onnx" if args.diarize else ""), info.language, turns
+    return rows, f"whisper:{args.model or 'small'}" + ("+sherpa-onnx" if args.diarize else ""), info.language, turns
+
+def cohere_runtime():
+    return Path(os.environ.get("VIDEO2TRANSCRIPT_COHERE_PYTHON",
+                               str(Path.home() / ".local/share/video2transcript/cohere-581cb557/bin/python"))).expanduser()
+
+def select_backend(args, cuda_available, runtime_available):
+    compatible = cuda_available and args.device != "cpu" and args.language in LANGUAGES and not args.diarize and not args.compute_type
+    if args.backend == "whisper":
+        return "whisper"
+    if args.backend in MODELS:
+        if not compatible or args.model:
+            raise ValueError("Cohere requires CUDA, a supported explicit language, FP16, and no Whisper model or diarization option")
+        if not runtime_available:
+            raise RuntimeError("Cohere runtime missing; install it as described in README")
+        return args.backend
+    if compatible and runtime_available and not args.model:
+        return "cohere"
+    return "whisper"
+
+def transcribe(path, args):
+    import ctranslate2
+    runtime = cohere_runtime()
+    backend = select_backend(args, ctranslate2.get_cuda_device_count() > 0, runtime.is_file())
+    if backend == "whisper":
+        if args.backend == "auto" and not args.model:
+            log("Auto backend selected Whisper (Cohere requires installed CUDA runtime, supported language and no diarization)")
+        if args.word_timestamps or args.checkpoint_dir:
+            raise ValueError("--word-timestamps and --checkpoint-dir require the Cohere backend")
+        return transcribe_whisper(path, args)
+    with tempfile.TemporaryDirectory(prefix="video2transcript-cohere-") as tmp:
+        output = Path(tmp) / "rows.json"
+        cmd = [str(runtime), str(Path(__file__).with_name("video2transcript_cohere.py")), str(path), str(output),
+               "--backend", backend, "--language", args.language, "--gpu-index", str(args.gpu_index)]
+        if args.word_timestamps:
+            cmd.append("--word-timestamps")
+        if args.checkpoint_dir:
+            cmd.extend(["--checkpoint-dir", str(args.checkpoint_dir)])
+        subprocess.run(cmd, check=True)
+        rows = json.loads(output.read_text())
+    return rows, MODELS[backend][0] + "@" + MODELS[backend][1], args.language, []
 
 def atomic_write(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -359,7 +406,11 @@ def main(argv=None):
     parser.add_argument("source", help="Public HTTP(S) video URL or local media file")
     parser.add_argument("-o", "--output", type=Path)
     parser.add_argument("-l", "--language", default="zh", help="Language code or auto")
-    parser.add_argument("--model", default="small")
+    parser.add_argument("--backend", choices=["auto", "cohere", "nano", "whisper"], default="auto")
+    parser.add_argument("--model", help="Whisper model; selects Whisper in auto mode")
+    parser.add_argument("--gpu-index", type=int, default=0, help="CUDA device index (after CUDA_VISIBLE_DEVICES)")
+    parser.add_argument("--word-timestamps", action="store_true", help="Cohere native word/character alignment in JSON")
+    parser.add_argument("--checkpoint-dir", type=Path, help="Persistent Cohere progress and resumable chunks")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--compute-type")
     parser.add_argument("--force-asr", action="store_true")
@@ -369,6 +420,8 @@ def main(argv=None):
     parser.add_argument("--speaker-threshold", type=float, default=0.9)
     parser.add_argument("--diarization-models", type=Path, default=Path.home() / ".cache/video2transcript/diarization")
     args = parser.parse_args(argv)
+    if args.gpu_index < 0:
+        parser.error("--gpu-index must be non-negative")
     if args.num_speakers is not None and (not args.diarize or args.num_speakers < 1):
         parser.error("--num-speakers requires --diarize and a positive count")
     if not 0 < args.speaker_threshold <= 2:
@@ -388,7 +441,7 @@ def main(argv=None):
                 if info.get("_type") in {"playlist", "multi_video"}:
                     raise ValueError("Please provide a single video URL")
                 title, identifier = info.get("title", "Video"), info.get("id", "transcript")
-                if not args.force_asr and not args.diarize and language != "auto":
+                if not args.force_asr and not args.diarize and not args.word_timestamps and not args.checkpoint_dir and language != "auto":
                     rows, origin = choose_subtitles(info, language)
                 if not rows:
                     log("Downloading audio for diarization" if args.diarize else "No usable captions; downloading audio")
@@ -402,13 +455,16 @@ def main(argv=None):
         output = args.output or Path(f"{safe_id}.{args.format}")
         speaker_count = len({turn["speaker"] for turn in turns})
         warning = "Possible over-clustering; verify speaker count" if args.diarize and args.num_speakers is None and speaker_count > 20 else None
+        precision = "chunk" if any(x.get("timestamp_precision") == "chunk" for x in rows) else "segment"
         if args.format == "json":
             content = json.dumps({"title": title, "source": args.source, "method": origin,
-                                  "language": language, "segments": rows,
+                                  "language": language, "timestamp_precision": precision, "segments": rows,
                                   **({"speaker_turns": turns, "speaker_count": speaker_count, "diarization_warning": warning} if args.diarize else {})},
                                  ensure_ascii=False, indent=2) + "\n"
         else:
             content = f"# {title}\n# Method: {origin} | Language: {language}\n\n"
+            if precision == "chunk":
+                content += "# Timestamps are 30-second audio chunk ranges, not exact speech boundaries.\n\n"
             if warning:
                 content += f"# Warning: {warning}\n\n"
             content += "".join(f"[{stamp(x['start'])} - {stamp(x['end'])}] "
