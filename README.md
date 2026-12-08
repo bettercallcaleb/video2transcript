@@ -40,6 +40,14 @@ video2transcript "VIDEO_URL" --backend qwen --checkpoint-dir runs/recording
 
 Qwen uses a pinned model revision, BF16 and 30-second chunks. First use downloads the pinned weights; cached weights work offline for local files. The isolated runtime pins qwen-asr 0.0.6 and Transformers 4.57.6, and saves the resolved dependencies. Set `VIDEO2TRANSCRIPT_QWEN_PYTHON` to override its interpreter. By default Qwen selects CUDA index 1 when at least two GPUs are visible (useful for reserving GPU 0), otherwise index 0. Override with `--gpu-index`; other backends retain index 0. Explicit Qwen supports 30 languages: zh, en, yue, ar, de, fr, es, pt, id, it, ko, ru, th, vi, ja, tr, hi, ms, nl, sv, da, fi, pl, cs, fil, fa, el, ro, hu, mk. Use `--backend qwen -l auto` for per-chunk automatic language detection; JSON contains detected_languages for each nonempty chunk and the top-level language is a single code, mixed, or und (unknown). TXT also shows chunk language labels. Auto backend routing is unchanged; non-Chinese inputs do not automatically select Qwen. Qwen does not provide word alignment or diarization. Use explicit `--backend qwen` for resumable Qwen checkpoints; automatic checkpoint requests retain Cohere for backward compatibility.
 
+### Optional Qwen silence gating
+
+```bash
+video2transcript recording.wav --backend qwen -l auto --qwen-vad --format json
+```
+
+`--qwen-vad` forces ASR and runs the bundled Faster-Whisper Silero VAD on the full decoded audio. Only whole chunks on the fixed 30-second grid (including the final partial chunk) with no detected speech are skipped; retained chunks are passed unchanged to Qwen. There is no minimum speech-duration cutoff. The model revision, VAD policy, runtime versions and selected chunks are frozen in checkpoint manifests; skipped chunks are journaled. Use a fresh checkpoint when enabling or disabling VAD. Output methods include `+silero-vad`. If all chunks have no speech, the CLI reports no speech and does not write a transcript. This optional heuristic may miss speech, especially quiet or noisy speech, and cannot prevent hallucinations inside retained chunks. Default behavior remains unchanged.
+
 ### Cohere runtime
 
 Install the normal CLI first, then install a separate runtime from the repository. The parent Python must have a compatible CUDA-enabled PyTorch, torchaudio, torchvision, and faster-whisper installation. The validated configuration is Python 3.13, torch 2.8.0+cu129, torchvision 0.23.0+cu129 and torchaudio 2.8.0+cu129.

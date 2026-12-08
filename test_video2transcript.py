@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from yt_dlp.utils import DownloadError
-from video2transcript_cohere import QWEN_LANGUAGES, qwen_language, detected_qwen_languages
+from video2transcript_cohere import QWEN_LANGUAGES, qwen_language, detected_qwen_languages, speech_chunk_indices, qwen_vad_chunks
 from types import SimpleNamespace
 
 from video2transcript import main, reddit_access_denied, select_backend, assign_speaker, split_speakers, download_ranges, atomic_write, bili_audio_urls, bili_identity, parse_subtitles, stamp
@@ -121,6 +121,33 @@ class Tests(unittest.TestCase):
             with patch("video2transcript.load_url", return_value=("title", "id", None, None, Path(tmp)/"audio.wav")) as load, patch("video2transcript.transcribe", side_effect=DownloadError("HTTP 403")):
                 self.assertEqual(main([source, "--fallback-source", alternate, "-o", str(out)]), 1)
                 self.assertEqual(load.call_count, 1)
+
+    def test_vad_chunk_boundaries(self):
+        self.assertEqual(speech_chunk_indices([], 960001), set())
+        self.assertEqual(speech_chunk_indices([{"start": 0, "end": 480000}], 960001), {0})
+        self.assertEqual(speech_chunk_indices([{"start": 480000, "end": 480001}], 960001), {1})
+        self.assertEqual(speech_chunk_indices([{"start": 479999, "end": 480001}], 960001), {0, 1})
+        self.assertEqual(speech_chunk_indices([{"start": 960000, "end": 960002}], 960001), {2})
+        self.assertEqual(speech_chunk_indices([{"start": 960001, "end": 960002}], 960001), set())
+
+    def test_vad_policy(self):
+        import numpy as np
+        audio = np.zeros(960001, dtype=np.float32)
+        with patch("faster_whisper.vad.get_speech_timestamps", return_value=[{"start": 960000, "end": 960001}]) as vad:
+            selected, signature = qwen_vad_chunks(audio)
+            self.assertEqual(selected, {2})
+            self.assertEqual(signature["speech_chunks"], [2])
+            self.assertEqual(signature["options"]["min_speech_duration_ms"], 0)
+            self.assertEqual(signature["options"]["speech_pad_ms"], 0)
+            self.assertIs(vad.call_args.args[0], audio)
+
+    def test_vad_explicit_routing(self):
+        args = SimpleNamespace(backend="qwen", device="auto", language="ja", diarize=False, compute_type=None, model=None, qwen_vad=True)
+        self.assertEqual(select_backend(args, True, False, True), "qwen")
+        for backend in ("auto", "whisper", "cohere", "nano"):
+            args.backend = backend
+            with self.assertRaises(ValueError):
+                select_backend(args, True, True, True)
 
     def test_bili(self):
         info = {"webpage_url": "https://www.bilibili.com/video/BV123?p=2"}

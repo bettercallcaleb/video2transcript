@@ -362,6 +362,8 @@ def select_backend(args, cuda_available, runtime_available, qwen_available=False
     qwen_compatible = (cuda_available and args.device != "cpu" and not args.diarize
                        and not args.compute_type and not args.model and not getattr(args, "word_timestamps", False)
                        and (args.language in QWEN_LANGUAGES or args.language == "auto"))
+    if getattr(args, "qwen_vad", False) and args.backend != "qwen":
+        raise ValueError("--qwen-vad requires explicit --backend qwen")
     if args.backend == "whisper":
         return "whisper"
     if args.backend == "qwen":
@@ -406,13 +408,18 @@ def transcribe(path, args):
             cmd.append("--word-timestamps")
         if args.checkpoint_dir:
             cmd.extend(["--checkpoint-dir", str(args.checkpoint_dir)])
+        if getattr(args, "qwen_vad", False):
+            cmd.append("--qwen-vad")
         subprocess.run(cmd, check=True)
         rows = json.loads(output.read_text())
     language = args.language
     if backend == "qwen" and language == "auto":
         languages = {code for row in rows for code in row.get("detected_languages", []) if code != "und"}
         language = next(iter(languages)) if len(languages) == 1 else ("mixed" if languages else "und")
-    return rows, ASR_MODELS[backend][0] + "@" + ASR_MODELS[backend][1], language, []
+    method = ASR_MODELS[backend][0] + "@" + ASR_MODELS[backend][1]
+    if getattr(args, "qwen_vad", False):
+        method += "+silero-vad"
+    return rows, method, language, []
 
 def atomic_write(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -441,7 +448,7 @@ def load_url(url, args, folder, allow_captions=True):
     if info.get("_type") in {"playlist", "multi_video"}:
         raise ValueError("Please provide a single video URL")
     rows = origin = None
-    if allow_captions and not args.force_asr and not args.diarize and not args.word_timestamps and not args.checkpoint_dir and args.language != "auto":
+    if allow_captions and not args.force_asr and not args.diarize and not args.word_timestamps and not args.checkpoint_dir and args.language != "auto" and not args.qwen_vad:
         rows, origin = choose_subtitles(info, args.language)
     audio = None
     if not rows:
@@ -463,12 +470,15 @@ def main(argv=None):
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--compute-type")
     parser.add_argument("--force-asr", action="store_true")
+    parser.add_argument("--qwen-vad", action="store_true", help="Opt-in Qwen ASR: skip whole chunks without detected speech; forces ASR")
     parser.add_argument("--format", choices=["txt", "json"], default="txt")
     parser.add_argument("--diarize", action="store_true", help="Identify anonymous speaker turns locally; uses ASR even if captions exist")
     parser.add_argument("--num-speakers", type=int, help="Known speaker count; default auto")
     parser.add_argument("--speaker-threshold", type=float, default=0.9)
     parser.add_argument("--diarization-models", type=Path, default=Path.home() / ".cache/video2transcript/diarization")
     args = parser.parse_args(argv)
+    if args.qwen_vad and args.backend != "qwen":
+        parser.error("--qwen-vad requires explicit --backend qwen")
     if args.gpu_index is not None and args.gpu_index < 0:
         parser.error("--gpu-index must be non-negative")
     if args.num_speakers is not None and (not args.diarize or args.num_speakers < 1):
