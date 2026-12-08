@@ -2,10 +2,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from yt_dlp.utils import DownloadError
+from video2transcript_cohere import QWEN_LANGUAGES, qwen_language, detected_qwen_languages
 from types import SimpleNamespace
 
-from video2transcript import select_backend, assign_speaker, split_speakers, download_ranges, atomic_write, bili_audio_urls, bili_identity, parse_subtitles, stamp
+from video2transcript import main, reddit_access_denied, select_backend, assign_speaker, split_speakers, download_ranges, atomic_write, bili_audio_urls, bili_identity, parse_subtitles, stamp
 
 class Tests(unittest.TestCase):
     def test_backend_selection(self):
@@ -51,6 +53,74 @@ class Tests(unittest.TestCase):
         args.device = "cpu"
         with self.assertRaises(ValueError):
             select_backend(args, True, True, True)
+
+    def test_qwen_languages(self):
+        self.assertEqual(len(QWEN_LANGUAGES), 30)
+        self.assertEqual(qwen_language("ja"), "Japanese")
+        self.assertEqual(qwen_language("yue"), "Cantonese")
+        self.assertIsNone(qwen_language("auto"))
+        self.assertEqual(detected_qwen_languages("Japanese, English,Japanese, unknown"), ["ja", "en", "und"])
+        self.assertEqual(detected_qwen_languages(""), [])
+        args = SimpleNamespace(backend="qwen", device="auto", language="ja", diarize=False, compute_type=None, model=None, word_timestamps=False)
+        for code in [*QWEN_LANGUAGES, "auto"]:
+            args.language = code
+            self.assertEqual(select_backend(args, True, False, True), "qwen")
+        args.language = "xx"
+        with self.assertRaises(ValueError):
+            select_backend(args, True, False, True)
+        with self.assertRaises(ValueError):
+            qwen_language("xx")
+        args.backend = "auto"
+        args.language = "auto"
+        self.assertEqual(select_backend(args, True, True, True), "whisper")
+        args.language = "yue"
+        self.assertEqual(select_backend(args, True, True, True), "whisper")
+
+    def test_reddit_denial(self):
+        error = DownloadError("HTTP Error 403: Forbidden")
+        for url in ("https://www.reddit.com/r/a/s/b", "https://redd.it/a", "https://v.redd.it/a"):
+            self.assertTrue(reddit_access_denied(url, error))
+        self.assertFalse(reddit_access_denied("https://reddit.com.example.com/a", error))
+        self.assertFalse(reddit_access_denied("https://reddit.com/a", DownloadError("Video unavailable: post 403123")))
+        self.assertFalse(reddit_access_denied("https://reddit.com/a", RuntimeError("403")))
+
+    def test_reddit_fallback_provenance(self):
+        source = "https://www.reddit.com/r/a/s/b"
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / "alternate.wav"
+            media.touch()
+            out = Path(tmp) / "out.json"
+            with patch("video2transcript.load_url", side_effect=DownloadError("HTTP 403")), patch("video2transcript.transcribe", return_value=([{"start": 0, "end": 1, "text": "hello"}], "mock", "en", [])) as asr:
+                self.assertEqual(main([source, "--fallback-source", str(media), "--format", "json", "-o", str(out)]), 0)
+                result = json.loads(out.read_text())
+                self.assertEqual(result["source"], source)
+                self.assertEqual(result["actual_source"], str(media))
+                self.assertEqual(asr.call_args.args[0], media)
+                out.unlink()
+                self.assertEqual(main([source, "-o", str(out)]), 1)
+                self.assertFalse(out.exists())
+                self.assertEqual(asr.call_count, 1)
+
+    def test_fallback_only_on_reddit_access_denial(self):
+        source = "https://www.reddit.com/r/a/s/b"
+        alternate = "https://example.com/video.mp4"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.txt"
+            row = {"start": 0, "end": 1, "text": "hello"}
+            with patch("video2transcript.load_url", return_value=("title", "id", [row], "captions", None)) as load:
+                self.assertEqual(main([source, "--fallback-source", alternate, "-o", str(out)]), 0)
+                self.assertEqual(load.call_count, 1)
+                self.assertNotIn("Actual source:", out.read_text())
+            with patch("video2transcript.load_url", side_effect=[DownloadError("authentication is required"), ("alt", "id", None, None, Path(tmp)/"audio.wav")]) as load, patch("video2transcript.transcribe", return_value=([row], "mock", "en", [])):
+                self.assertEqual(main([source, "--fallback-source", alternate, "-o", str(out)]), 0)
+                self.assertFalse(load.call_args.kwargs["allow_captions"])
+                self.assertIn("Actual source: " + alternate, out.read_text())
+            with patch("video2transcript.load_url", side_effect=DownloadError("Video unavailable")) as load:
+                self.assertEqual(main([source, "--fallback-source", alternate, "-o", str(out)]), 1)
+                self.assertEqual(load.call_count, 1)
+            with patch("video2transcript.load_url", return_value=("title", "id", None, None, Path(tmp)/"audio.wav")) as load, patch("video2transcript.transcribe", side_effect=DownloadError("HTTP 403")):
+                self.assertEqual(main([source, "--fallback-source", alternate, "-o", str(out)]), 1)
+                self.assertEqual(load.call_count, 1)
 
     def test_bili(self):
         info = {"webpage_url": "https://www.bilibili.com/video/BV123?p=2"}

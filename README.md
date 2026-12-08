@@ -22,7 +22,7 @@ video2transcript "VIDEO_URL" --force-asr --model large-v3
 
 Defaults: captions first, Chinese, Qwen3-ASR-1.7B (BF16) when its isolated CUDA runtime is installed. Otherwise auto mode selects Cohere for supported languages when available, then Whisper Small. English uses Cohere when available. The selected ASR backend and GPU are logged. Explicit backends fail clearly if unavailable; inference errors never silently switch models.
 
-### Qwen runtime (Chinese)
+### Qwen runtime (multilingual)
 
 Install the CLI first, with a compatible CUDA-enabled PyTorch and faster-whisper in the parent Python environment:
 
@@ -33,10 +33,12 @@ pip install -e .
 PYTHON=python ./setup-qwen.sh
 video2transcript "VIDEO_URL" -l zh
 video2transcript "VIDEO_URL" --backend qwen --gpu-index 0
+video2transcript recording.wav --backend qwen -l ja
+video2transcript recording.wav --backend qwen -l auto --format json
 video2transcript "VIDEO_URL" --backend qwen --checkpoint-dir runs/recording
 ```
 
-Qwen uses a pinned model revision, BF16 and 30-second chunks. First use downloads the pinned weights; cached weights work offline for local files. The isolated runtime pins qwen-asr 0.0.6 and Transformers 4.57.6, and saves the resolved dependencies. Set `VIDEO2TRANSCRIPT_QWEN_PYTHON` to override its interpreter. By default Qwen selects CUDA index 1 when at least two GPUs are visible (useful for reserving GPU 0), otherwise index 0. Override with `--gpu-index`; other backends retain index 0. Qwen currently supports Chinese only in this CLI and does not provide word alignment or diarization. Use explicit `--backend qwen` for resumable Qwen checkpoints; automatic checkpoint requests retain Cohere for backward compatibility.
+Qwen uses a pinned model revision, BF16 and 30-second chunks. First use downloads the pinned weights; cached weights work offline for local files. The isolated runtime pins qwen-asr 0.0.6 and Transformers 4.57.6, and saves the resolved dependencies. Set `VIDEO2TRANSCRIPT_QWEN_PYTHON` to override its interpreter. By default Qwen selects CUDA index 1 when at least two GPUs are visible (useful for reserving GPU 0), otherwise index 0. Override with `--gpu-index`; other backends retain index 0. Explicit Qwen supports 30 languages: zh, en, yue, ar, de, fr, es, pt, id, it, ko, ru, th, vi, ja, tr, hi, ms, nl, sv, da, fi, pl, cs, fil, fa, el, ro, hu, mk. Use `--backend qwen -l auto` for per-chunk automatic language detection; JSON contains detected_languages for each nonempty chunk and the top-level language is a single code, mixed, or und (unknown). TXT also shows chunk language labels. Auto backend routing is unchanged; non-Chinese inputs do not automatically select Qwen. Qwen does not provide word alignment or diarization. Use explicit `--backend qwen` for resumable Qwen checkpoints; automatic checkpoint requests retain Cohere for backward compatibility.
 
 ### Cohere runtime
 
@@ -64,6 +66,17 @@ Cohere and Qwen use 30-second audio chunks and preserves decoded text. Ordinary 
 Explicit Whisper model, CPU, auto language detection, custom compute precision and diarization select Whisper in auto mode. Whisper defaults to Small, FP16 on CUDA or INT8 on CPU. GPU index is relative to CUDA_VISIBLE_DEVICES. Explicit Cohere supports ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh. Fine-grained speaker attribution remains Whisper-only.
 
 The tool outputs timestamped UTF-8 text or structured JSON. Downloaded temporary audio is removed on exit. No API key or cloud transcription service is required. Video URLs still require internet access. Only access media you have permission to download and transcribe. Site restrictions, unavailable captions, rate limits and extractor changes can cause failures. ASR output can contain recognition errors; verify important quotes and numbers.
+
+## Reddit access errors
+
+Reddit can deny unauthenticated extractor requests. If you have a permitted local copy or an alternate public media URL, you can explicitly supply it:
+
+```bash
+video2transcript "REDDIT_URL" --fallback-source recording.mp4 -l ja
+video2transcript "REDDIT_URL" --fallback-source "PUBLIC_MEDIA_URL" -l ja --format json
+```
+
+Fallback is used only for Reddit access-denial download errors, never for ASR failures. It always transcribes the alternate audio rather than using unrelated captions. The output records both requested and actual sources; the caller is responsible for verifying that the alternate media matches the original. No browser cookies, login automation, or third-party bypass service is used.
 
 ## Optional speaker diarization
 

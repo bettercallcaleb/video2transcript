@@ -14,6 +14,29 @@ QWEN_MODEL = ("Qwen/Qwen3-ASR-1.7B", "7278e1e70fe206f11671096ffdd38061171dd6e5")
 ASR_MODELS = {**MODELS, "qwen": QWEN_MODEL}
 LANGUAGES = {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}
 
+QWEN_LANGUAGES = {
+    "zh": "Chinese", "en": "English", "yue": "Cantonese", "ar": "Arabic",
+    "de": "German", "fr": "French", "es": "Spanish", "pt": "Portuguese",
+    "id": "Indonesian", "it": "Italian", "ko": "Korean", "ru": "Russian",
+    "th": "Thai", "vi": "Vietnamese", "ja": "Japanese", "tr": "Turkish",
+    "hi": "Hindi", "ms": "Malay", "nl": "Dutch", "sv": "Swedish",
+    "da": "Danish", "fi": "Finnish", "pl": "Polish", "cs": "Czech",
+    "fil": "Filipino", "fa": "Persian", "el": "Greek", "ro": "Romanian",
+    "hu": "Hungarian", "mk": "Macedonian",
+}
+
+def qwen_language(code):
+    if code == "auto":
+        return None
+    if code not in QWEN_LANGUAGES:
+        raise ValueError(f"Unsupported Qwen language: {code}")
+    return QWEN_LANGUAGES[code]
+
+def detected_qwen_languages(value):
+    reverse = {name.casefold(): code for code, name in QWEN_LANGUAGES.items()}
+    return list(dict.fromkeys(reverse.get(name.strip().casefold(), "und")
+                              for name in (value or "").split(",") if name.strip()))
+
 def write_json(path, value):
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
@@ -37,8 +60,9 @@ def main():
     audio = decode_audio(args.audio, sampling_rate=16000)
     model_id, revision = ASR_MODELS[args.backend]
     is_qwen = args.backend == "qwen"
-    if is_qwen and (args.language != "zh" or args.word_timestamps):
-        raise ValueError("Qwen backend currently supports Chinese without word alignment")
+    if is_qwen and args.word_timestamps:
+        raise ValueError("Qwen backend does not support word alignment")
+    language = qwen_language(args.language) if is_qwen else None
     signature = {"audio_sha256": hashlib.sha256(audio.tobytes()).hexdigest(), "model": model_id, "revision": revision,
                  "language": args.language, "chunk_seconds": 30, "dtype": "bfloat16" if is_qwen else "float16", "word_timestamps": args.word_timestamps}
     total = (len(audio) + 479999) // 480000
@@ -86,7 +110,7 @@ def main():
                 start, end = off / 16000, (off + len(chunk)) / 16000
                 with torch.inference_mode():
                     if is_qwen:
-                        result = model.transcribe(audio=(chunk, 16000), language="Chinese")
+                        result = model.transcribe(audio=(chunk, 16000), language=language)
                         text = result[0].text.strip() if result else ""
                     else:
                         inputs = processor.apply_transcription_request(chunk, language=args.language).to(device, dtype=model.dtype)
@@ -94,6 +118,8 @@ def main():
                         tokens = generated.sequences if args.word_timestamps else generated
                         text = processor.decode(tokens, skip_special_tokens=True, audio_chunk_index=inputs["audio_chunk_index"])[0].strip()
                     row = {"chunk": i, "start": start, "end": end, "text": text, "timestamp_precision": "chunk"}
+                    if is_qwen and args.language == "auto":
+                        row["detected_languages"] = detected_qwen_languages(result[0].language) if result else []
                     if args.word_timestamps and text:
                         aligned = processor.align_word_timestamps([text], generated.alignment_logits, inputs["attention_mask"], language=args.language)[0]
                         row["words"] = [{"text": w["text"], "start": min(end, start + w["timestamp"][0]), "end": min(end, start + w["timestamp"][1])} for w in aligned["chunks"]]

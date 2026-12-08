@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import requests
 import yt_dlp
 
-from video2transcript_cohere import LANGUAGES, MODELS, ASR_MODELS
+from video2transcript_cohere import LANGUAGES, MODELS, ASR_MODELS, QWEN_LANGUAGES
 
 HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}
 MEDIA_EXTS = {".m4a", ".mp3", ".webm", ".wav", ".mp4", ".ogg", ".opus", ".flac", ".mkv", ".aac"}
@@ -359,12 +359,14 @@ def qwen_runtime():
 
 def select_backend(args, cuda_available, runtime_available, qwen_available=False):
     compatible = cuda_available and args.device != "cpu" and args.language in LANGUAGES and not args.diarize and not args.compute_type
-    qwen_compatible = compatible and args.language == "zh" and not args.model and not getattr(args, "word_timestamps", False)
+    qwen_compatible = (cuda_available and args.device != "cpu" and not args.diarize
+                       and not args.compute_type and not args.model and not getattr(args, "word_timestamps", False)
+                       and (args.language in QWEN_LANGUAGES or args.language == "auto"))
     if args.backend == "whisper":
         return "whisper"
     if args.backend == "qwen":
         if not qwen_compatible:
-            raise ValueError("Qwen requires CUDA, Chinese, BF16, and no Whisper model, diarization or word alignment")
+            raise ValueError("Qwen requires CUDA, a supported language (or auto), BF16, and no Whisper model, diarization or word alignment")
         if not qwen_available:
             raise RuntimeError("Qwen runtime missing; run setup-qwen.sh")
         return "qwen"
@@ -374,7 +376,7 @@ def select_backend(args, cuda_available, runtime_available, qwen_available=False
         if not runtime_available:
             raise RuntimeError("Cohere runtime missing; install it as described in README")
         return args.backend
-    if qwen_compatible and qwen_available and not getattr(args, "checkpoint_dir", None):
+    if qwen_compatible and args.language == "zh" and qwen_available and not getattr(args, "checkpoint_dir", None):
         return "qwen"
     if compatible and runtime_available and not args.model:
         return "cohere"
@@ -406,7 +408,11 @@ def transcribe(path, args):
             cmd.extend(["--checkpoint-dir", str(args.checkpoint_dir)])
         subprocess.run(cmd, check=True)
         rows = json.loads(output.read_text())
-    return rows, ASR_MODELS[backend][0] + "@" + ASR_MODELS[backend][1], args.language, []
+    language = args.language
+    if backend == "qwen" and language == "auto":
+        languages = {code for row in rows for code in row.get("detected_languages", []) if code != "und"}
+        language = next(iter(languages)) if len(languages) == 1 else ("mixed" if languages else "und")
+    return rows, ASR_MODELS[backend][0] + "@" + ASR_MODELS[backend][1], language, []
 
 def atomic_write(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -420,10 +426,34 @@ def atomic_write(path, content):
         finally:
             temp.unlink(missing_ok=True)
 
+def reddit_access_denied(url, exc):
+    host = (urlparse(url).hostname or "").lower()
+    if not (host in {"reddit.com", "redd.it"} or host.endswith((".reddit.com", ".redd.it"))):
+        return False
+    message = str(exc).lower()
+    return isinstance(exc, yt_dlp.utils.DownloadError) and (
+        bool(re.search(r"\b(?:http(?: error)?|status(?: code)?)\s*[:=]?\s*(?:401|403)\b", message))
+        or "authentication is required" in message or "login required" in message)
+
+def load_url(url, args, folder, allow_captions=True):
+    with yt_dlp.YoutubeDL(options()) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info.get("_type") in {"playlist", "multi_video"}:
+        raise ValueError("Please provide a single video URL")
+    rows = origin = None
+    if allow_captions and not args.force_asr and not args.diarize and not args.word_timestamps and not args.checkpoint_dir and args.language != "auto":
+        rows, origin = choose_subtitles(info, args.language)
+    audio = None
+    if not rows:
+        log("Downloading audio for diarization" if args.diarize else "No usable captions; downloading audio")
+        audio = download_audio(url, info, folder)
+    return info.get("title", "Video"), info.get("id", "transcript"), rows, origin, audio
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Get captions or transcribe public video/audio locally")
     parser.add_argument("source", help="Public HTTP(S) video URL or local media file")
     parser.add_argument("-o", "--output", type=Path)
+    parser.add_argument("--fallback-source", help="Authorized alternate public media URL or local file, used only after Reddit access denial")
     parser.add_argument("-l", "--language", default="zh", help="Language code or auto")
     parser.add_argument("--backend", choices=["auto", "qwen", "cohere", "nano", "whisper"], default="auto")
     parser.add_argument("--model", help="Whisper model; selects Whisper in auto mode")
@@ -450,21 +480,31 @@ def main(argv=None):
         rows = origin = None
         turns = []
         language = args.language
+        actual_source = args.source
         with tempfile.TemporaryDirectory(prefix="video2transcript-") as tmp:
             if source.is_file():
                 title, identifier = source.stem, source.stem
                 rows, origin, language, turns = transcribe(source, args)
             elif urlparse(args.source).scheme in {"http", "https"}:
-                with yt_dlp.YoutubeDL(options()) as ydl:
-                    info = ydl.extract_info(args.source, download=False)
-                if info.get("_type") in {"playlist", "multi_video"}:
-                    raise ValueError("Please provide a single video URL")
-                title, identifier = info.get("title", "Video"), info.get("id", "transcript")
-                if not args.force_asr and not args.diarize and not args.word_timestamps and not args.checkpoint_dir and language != "auto":
-                    rows, origin = choose_subtitles(info, language)
+                try:
+                    title, identifier, rows, origin, audio = load_url(args.source, args, Path(tmp))
+                except yt_dlp.utils.DownloadError as exc:
+                    if not reddit_access_denied(args.source, exc):
+                        raise
+                    if not args.fallback_source:
+                        raise RuntimeError("Reddit denied access; provide an authorized local file or public media URL via --fallback-source. No login cookies are used.") from exc
+                    actual_source = args.fallback_source
+                    log(f"Reddit denied access; using user-supplied alternate media: {actual_source}")
+                    alternate = Path(actual_source).expanduser()
+                    fallback_dir = Path(tmp) / "fallback"
+                    fallback_dir.mkdir()
+                    if alternate.is_file():
+                        title, identifier, audio = alternate.stem, alternate.stem, alternate
+                    elif urlparse(actual_source).scheme in {"http", "https"}:
+                        title, identifier, rows, origin, audio = load_url(actual_source, args, fallback_dir, allow_captions=False)
+                    else:
+                        raise ValueError("Expected an authorized alternate public URL or existing local file")
                 if not rows:
-                    log("Downloading audio for diarization" if args.diarize else "No usable captions; downloading audio")
-                    audio = download_audio(args.source, info, Path(tmp))
                     rows, origin, language, turns = transcribe(audio, args)
             else:
                 raise ValueError("Expected a public video URL or existing local file")
@@ -478,16 +518,20 @@ def main(argv=None):
         if args.format == "json":
             content = json.dumps({"title": title, "source": args.source, "method": origin,
                                   "language": language, "timestamp_precision": precision, "segments": rows,
+                                  **({"actual_source": actual_source} if actual_source != args.source else {}),
                                   **({"speaker_turns": turns, "speaker_count": speaker_count, "diarization_warning": warning} if args.diarize else {})},
                                  ensure_ascii=False, indent=2) + "\n"
         else:
             content = f"# {title}\n# Method: {origin} | Language: {language}\n\n"
+            if actual_source != args.source:
+                content += f"# Requested source: {args.source}\n# Actual source: {actual_source}\n\n"
             if precision == "chunk":
                 content += "# Timestamps are 30-second audio chunk ranges, not exact speech boundaries.\n\n"
             if warning:
                 content += f"# Warning: {warning}\n\n"
             content += "".join(f"[{stamp(x['start'])} - {stamp(x['end'])}] "
                                + (f"{x['speaker']}: " if "speaker" in x else "")
+                               + (f"[languages: {','.join(x['detected_languages']) or 'und'}] " if "detected_languages" in x else "")
                                + x["text"] + "\n" for x in rows)
         atomic_write(output, content)
         log(f"Saved {len(rows)} segments to {output}")
