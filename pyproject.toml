@@ -16,4 +16,4 @@ diarize = ["sherpa-onnx>=1.12,<2"]
 video2transcript = "video2transcript:main"
 
 [tool.setuptools]
-py-modules = ["video2transcript", "video2transcript_cohere"]
+py-modules = ["video2transcript", "video2transcript_cohere", "video2transcript_nemotron"]

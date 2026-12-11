@@ -14,6 +14,7 @@ import requests
 import yt_dlp
 
 from video2transcript_cohere import LANGUAGES, MODELS, ASR_MODELS, QWEN_LANGUAGES
+from video2transcript_nemotron import MODEL_ID as NEMOTRON_MODEL, MODEL_REVISION as NEMOTRON_REVISION, assign_segment_speaker, validate_turns
 
 HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}
 MEDIA_EXTS = {".m4a", ".mp3", ".webm", ".wav", ".mp4", ".ogg", ".opus", ".flac", ".mkv", ".aac"}
@@ -257,13 +258,40 @@ def download_audio(url, info, folder):
             return path
     raise RuntimeError("No downloaded audio file")
 
+def nemotron_runtime():
+    return Path(os.environ.get("VIDEO2TRANSCRIPT_NEMOTRON_PYTHON",
+                               str(Path.home() / ".local/share/video2transcript/nemotron-5.26.0/bin/python"))).expanduser()
+
+def diarization_backend(args):
+    explicit = getattr(args, "diarization_backend", None)
+    if explicit:
+        return explicit
+    if (getattr(args, "num_speakers", None) is not None or
+            getattr(args, "speaker_threshold", None) is not None or
+            getattr(args, "diarization_models", None) is not None):
+        return "sherpa"
+    return "nemotron"
+
+def nemotron_turns(path, args):
+    runtime = nemotron_runtime()
+    if not runtime.is_file():
+        raise RuntimeError("Nemotron runtime missing; run setup-nemotron.sh")
+    with tempfile.TemporaryDirectory(prefix="video2transcript-diarization-") as tmp:
+        output = Path(tmp) / "turns.json"
+        cmd = [str(runtime), str(Path(__file__).with_name("video2transcript_nemotron.py")),
+               str(path), str(output), "--gpu-index", str(args.gpu_index)]
+        subprocess.run(cmd, check=True)
+        turns = validate_turns(json.loads(output.read_text()))
+    log(f"Nemotron diarization: {len({t['speaker'] for t in turns})} speakers, {len(turns)} turns")
+    return turns
+
 def speaker_turns(path, args):
     try:
         import sherpa_onnx as sherpa
     except ImportError as exc:
         raise RuntimeError("Install the optional diarization extra: pip install 'video2transcript[diarize]'") from exc
     from faster_whisper.audio import decode_audio
-    root = args.diarization_models.expanduser()
+    root = (args.diarization_models or Path.home() / ".cache/video2transcript/diarization").expanduser()
     segmentation = root / "sherpa-onnx-pyannote-segmentation-3-0" / "model.onnx"
     embedding = root / "embedding.onnx"
     if not segmentation.is_file() or not embedding.is_file():
@@ -275,7 +303,7 @@ def speaker_turns(path, args):
             num_threads=4),
         embedding=sherpa.SpeakerEmbeddingExtractorConfig(model=str(embedding), num_threads=4),
         clustering=sherpa.FastClusteringConfig(num_clusters=args.num_speakers or -1,
-                                               threshold=args.speaker_threshold),
+                                               threshold=args.speaker_threshold if args.speaker_threshold is not None else 0.9),
         min_duration_on=0.3, min_duration_off=0.5)
     if not config.validate():
         raise RuntimeError("Invalid diarization configuration")
@@ -334,20 +362,34 @@ def transcribe_whisper(path, args):
     if device == "auto":
         device = "cuda" if ctranslate2.get_cuda_device_count() else "cpu"
     compute = args.compute_type or ("float16" if device == "cuda" else "int8")
-    log(f"Whisper model={args.model or 'small'} device={device} compute={compute}")
+    diarizer = diarization_backend(args) if args.diarize else None
+    turns = []
+    if diarizer == "nemotron":
+        if device != "cuda":
+            raise ValueError("Nemotron diarization requires CUDA; use --diarization-backend sherpa for CPU")
+        turns = nemotron_turns(path, args)
+    elif diarizer == "sherpa":
+        turns = speaker_turns(path, args)
+    log(f"Whisper model={args.model or 'small'} device={device} gpu-index={args.gpu_index} compute={compute}")
     model = WhisperModel(args.model or "small", device=device, device_index=args.gpu_index, compute_type=compute)
-    turns = speaker_turns(path, args) if args.diarize else []
     extra = {"word_timestamps": True, "condition_on_previous_text": False,
-             "multilingual": args.language == "auto"} if args.diarize else {}
+             "multilingual": args.language == "auto"} if diarizer == "sherpa" else {}
     segments, info = model.transcribe(str(path), language=None if args.language == "auto" else args.language,
                                      beam_size=3, vad_filter=True, **extra)
     rows = []
     for segment in segments:
         row = {"start": segment.start, "end": segment.end, "text": segment.text.strip()}
-        rows.extend(split_speakers(row, segment.words, turns) if args.diarize else [row])
+        if diarizer == "sherpa":
+            rows.extend(split_speakers(row, segment.words, turns))
+        elif diarizer == "nemotron":
+            rows.append({**row, "speaker": assign_segment_speaker(row["start"], row["end"], turns)})
+        else:
+            rows.append(row)
         if len(rows) % 100 == 0:
             log(f"Transcribed through {stamp(segment.end)}")
-    return rows, f"whisper:{args.model or 'small'}" + ("+sherpa-onnx" if args.diarize else ""), info.language, turns
+    suffix = ("+" + NEMOTRON_MODEL + "@" + NEMOTRON_REVISION if diarizer == "nemotron"
+              else "+sherpa-onnx" if diarizer == "sherpa" else "")
+    return rows, f"whisper:{args.model or 'small'}" + suffix, info.language, turns
 
 def cohere_runtime():
     return Path(os.environ.get("VIDEO2TRANSCRIPT_COHERE_PYTHON",
@@ -385,6 +427,7 @@ def select_backend(args, cuda_available, runtime_available, qwen_available=False
     return "whisper"
 
 def transcribe(path, args):
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     import ctranslate2
     count = ctranslate2.get_cuda_device_count()
     cohere = cohere_runtime()
@@ -392,7 +435,9 @@ def transcribe(path, args):
     backend = select_backend(args, count > 0, cohere.is_file(), qwen.is_file())
     runtime = qwen if backend == "qwen" else cohere
     if args.gpu_index is None:
-        args.gpu_index = 1 if backend == "qwen" and count > 1 else 0
+        args.gpu_index = 0
+    if args.device != "cpu" and (args.device == "cuda" or backend != "whisper" or count > 0) and args.gpu_index >= count:
+        raise ValueError(f"CUDA index {args.gpu_index} unavailable ({count} visible devices)")
     log(f"ASR backend={backend} gpu-index={args.gpu_index}")
     if backend == "whisper":
         if args.backend == "auto" and not args.model:
@@ -464,7 +509,7 @@ def main(argv=None):
     parser.add_argument("-l", "--language", default="zh", help="Language code or auto")
     parser.add_argument("--backend", choices=["auto", "qwen", "cohere", "nano", "whisper"], default="auto")
     parser.add_argument("--model", help="Whisper model; selects Whisper in auto mode")
-    parser.add_argument("--gpu-index", type=int, default=None, help="CUDA device index; auto uses index 1 for Qwen on multi-GPU systems, otherwise 0")
+    parser.add_argument("--gpu-index", type=int, default=None, help="CUDA device index (default 0 for all GPU backends; relative to CUDA_VISIBLE_DEVICES)")
     parser.add_argument("--word-timestamps", action="store_true", help="Cohere native word/character alignment in JSON")
     parser.add_argument("--checkpoint-dir", type=Path, help="Persistent Qwen (explicit backend) or Cohere progress and resumable chunks")
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
@@ -474,8 +519,9 @@ def main(argv=None):
     parser.add_argument("--format", choices=["txt", "json"], default="txt")
     parser.add_argument("--diarize", action="store_true", help="Identify anonymous speaker turns locally; uses ASR even if captions exist")
     parser.add_argument("--num-speakers", type=int, help="Known speaker count; default auto")
-    parser.add_argument("--speaker-threshold", type=float, default=0.9)
-    parser.add_argument("--diarization-models", type=Path, default=Path.home() / ".cache/video2transcript/diarization")
+    parser.add_argument("--diarization-backend", choices=["nemotron", "sherpa"], help="Default Nemotron on CUDA; legacy sherpa-specific options select sherpa")
+    parser.add_argument("--speaker-threshold", type=float)
+    parser.add_argument("--diarization-models", type=Path)
     args = parser.parse_args(argv)
     if args.qwen_vad and args.backend != "qwen":
         parser.error("--qwen-vad requires explicit --backend qwen")
@@ -483,8 +529,17 @@ def main(argv=None):
         parser.error("--gpu-index must be non-negative")
     if args.num_speakers is not None and (not args.diarize or args.num_speakers < 1):
         parser.error("--num-speakers requires --diarize and a positive count")
-    if not 0 < args.speaker_threshold <= 2:
+    if args.speaker_threshold is not None and not 0 < args.speaker_threshold <= 2:
         parser.error("--speaker-threshold must be in (0, 2]")
+    legacy_options = any(x is not None for x in (args.num_speakers, args.speaker_threshold, args.diarization_models))
+    if not args.diarize and (args.diarization_backend or legacy_options):
+        parser.error("Diarization options require --diarize")
+    if args.diarize and diarization_backend(args) == "nemotron" and legacy_options:
+        parser.error("Known speaker count, clustering threshold and model directory require sherpa")
+    if args.diarize and diarization_backend(args) == "nemotron" and args.device == "cpu":
+        parser.error("Nemotron requires CUDA; use --diarization-backend sherpa for CPU")
+    if args.diarize:
+        log(f"Diarization backend={diarization_backend(args)}")
     try:
         source = Path(args.source).expanduser()
         rows = origin = None
@@ -529,7 +584,7 @@ def main(argv=None):
             content = json.dumps({"title": title, "source": args.source, "method": origin,
                                   "language": language, "timestamp_precision": precision, "segments": rows,
                                   **({"actual_source": actual_source} if actual_source != args.source else {}),
-                                  **({"speaker_turns": turns, "speaker_count": speaker_count, "diarization_warning": warning} if args.diarize else {})},
+                                  **({"speaker_turns": turns, "speaker_count": speaker_count, "diarization_backend": diarization_backend(args), "diarization_warning": warning} if args.diarize else {})},
                                  ensure_ascii=False, indent=2) + "\n"
         else:
             content = f"# {title}\n# Method: {origin} | Language: {language}\n\n"

@@ -9,6 +9,74 @@ from types import SimpleNamespace
 
 from video2transcript import main, reddit_access_denied, select_backend, assign_speaker, split_speakers, download_ranges, atomic_write, bili_audio_urls, bili_identity, parse_subtitles, stamp
 
+from video2transcript import diarization_backend, transcribe_whisper, transcribe, nemotron_turns
+from video2transcript_nemotron import assign_segment_speaker, validate_turns
+
+class NemotronTests(unittest.TestCase):
+    def args(self, **kwargs):
+        return SimpleNamespace(**dict(dict(diarize=True, diarization_backend=None, num_speakers=None,
+            speaker_threshold=None, diarization_models=None, device="cuda", gpu_index=0, compute_type=None,
+            model="small", language="en", backend="whisper", word_timestamps=False, checkpoint_dir=None), **kwargs))
+
+    def test_legacy_routing(self):
+        self.assertEqual(diarization_backend(self.args()), "nemotron")
+        self.assertEqual(diarization_backend(self.args(num_speakers=2)), "sherpa")
+        self.assertEqual(diarization_backend(self.args(diarization_backend="sherpa")), "sherpa")
+
+    def test_overlap(self):
+        a = {"start":0, "end":0.6, "speaker":"SPEAKER_01"}
+        b = {"start":0.6, "end":1, "speaker":"SPEAKER_02"}
+        self.assertEqual(assign_segment_speaker(0,1,[a]), "SPEAKER_01")
+        self.assertEqual(assign_segment_speaker(0,1,[a,b]), "AMBIGUOUS")
+        self.assertEqual(assign_segment_speaker(0,2,[a,a]), "UNKNOWN")
+        self.assertEqual(assign_segment_speaker(2,3,[a]), "UNKNOWN")
+        self.assertEqual(assign_segment_speaker(0,0,[a]), "UNKNOWN")
+
+    def test_validate_turns(self):
+        a = {"start":1, "end":2, "speaker":"SPEAKER_01"}
+        b = {"start":0, "end":1, "speaker":"SPEAKER_02"}
+        self.assertEqual(validate_turns([a,b]), [b,a])
+        for value in [None, [dict(a,end=float("nan"))], [dict(a,end=0)], [dict(a,speaker="SPEAKER_09")]]:
+            with self.assertRaises(ValueError):
+                validate_turns(value)
+
+    def test_independent_asr_and_same_gpu(self):
+        seg = SimpleNamespace(start=0.,end=1.,text=" Hello world. ")
+        turn = {"start":0,"end":1,"speaker":"SPEAKER_01"}
+        with patch("faster_whisper.WhisperModel") as model, patch("video2transcript.nemotron_turns",return_value=[turn]) as diar:
+            model.return_value.transcribe.return_value = ([seg],SimpleNamespace(language="en"))
+            args=self.args(gpu_index=3)
+            rows, method, _, turns=transcribe_whisper(Path("audio.wav"),args)
+            self.assertEqual(model.call_args.kwargs["device_index"],3)
+            self.assertEqual(diar.call_args.args[1].gpu_index,3)
+            self.assertEqual(rows,[{"start":0.,"end":1.,"text":"Hello world.","speaker":"SPEAKER_01"}])
+            self.assertEqual(turns,[turn])
+            self.assertIn("52a432672732425e4c19765b9fec9b5810e6f4ba",method)
+            options=model.return_value.transcribe.call_args.kwargs.copy()
+            plain=transcribe_whisper(Path("audio.wav"),self.args(diarize=False,gpu_index=3))[0]
+            self.assertEqual(options,model.return_value.transcribe.call_args.kwargs)
+            self.assertEqual(plain,[{k:v for k,v in rows[0].items() if k!="speaker"}])
+            self.assertEqual(diar.call_count,1)
+
+    def test_failure_no_fallback(self):
+        with patch("video2transcript.nemotron_turns",side_effect=RuntimeError("failure")), patch("faster_whisper.WhisperModel") as model:
+            with self.assertRaisesRegex(RuntimeError,"failure"):
+                transcribe_whisper(Path("audio.wav"),self.args())
+            model.assert_not_called()
+        with self.assertRaisesRegex(ValueError,"CUDA"):
+            transcribe_whisper(Path("audio.wav"),self.args(device="cpu"))
+
+    def test_gpu_default_all_backends(self):
+        for backend in ("qwen","cohere","nano"):
+            args=self.args(backend=backend,diarize=False,gpu_index=None)
+            with patch("ctranslate2.get_cuda_device_count",return_value=2), patch("video2transcript.select_backend",return_value=backend), patch("video2transcript.subprocess.run") as run:
+                def fake_run(cmd,**kw):
+                    Path(cmd[3]).write_text('[{"start":0,"end":1,"text":"hi"}]')
+                run.side_effect=fake_run
+                transcribe(Path("audio.wav"),args)
+                cmd=run.call_args.args[0]
+                self.assertEqual(cmd[cmd.index("--gpu-index")+1],"0")
+
 class Tests(unittest.TestCase):
     def test_backend_selection(self):
         args = SimpleNamespace(backend="auto", device="auto", language="zh", diarize=False, compute_type=None, model=None)

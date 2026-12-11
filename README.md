@@ -38,7 +38,7 @@ video2transcript recording.wav --backend qwen -l auto --format json
 video2transcript "VIDEO_URL" --backend qwen --checkpoint-dir runs/recording
 ```
 
-Qwen uses a pinned model revision, BF16 and 30-second chunks. First use downloads the pinned weights; cached weights work offline for local files. The isolated runtime pins qwen-asr 0.0.6 and Transformers 4.57.6, and saves the resolved dependencies. Set `VIDEO2TRANSCRIPT_QWEN_PYTHON` to override its interpreter. By default Qwen selects CUDA index 1 when at least two GPUs are visible (useful for reserving GPU 0), otherwise index 0. Override with `--gpu-index`; other backends retain index 0. Explicit Qwen supports 30 languages: zh, en, yue, ar, de, fr, es, pt, id, it, ko, ru, th, vi, ja, tr, hi, ms, nl, sv, da, fi, pl, cs, fil, fa, el, ro, hu, mk. Use `--backend qwen -l auto` for per-chunk automatic language detection; JSON contains detected_languages for each nonempty chunk and the top-level language is a single code, mixed, or und (unknown). TXT also shows chunk language labels. Auto backend routing is unchanged; non-Chinese inputs do not automatically select Qwen. Qwen does not provide word alignment or diarization. Use explicit `--backend qwen` for resumable Qwen checkpoints; automatic checkpoint requests retain Cohere for backward compatibility.
+Qwen uses a pinned model revision, BF16 and 30-second chunks. First use downloads the pinned weights; cached weights work offline for local files. The isolated runtime pins qwen-asr 0.0.6 and Transformers 4.57.6, and saves the resolved dependencies. Set `VIDEO2TRANSCRIPT_QWEN_PYTHON` to override its interpreter. All GPU ASR backends default to CUDA index 0, including Qwen. Override with `--gpu-index`; indices are relative to CUDA_VISIBLE_DEVICES. PCI_BUS_ID ordering is used unless the environment sets another ordering. Explicit Qwen supports 30 languages: zh, en, yue, ar, de, fr, es, pt, id, it, ko, ru, th, vi, ja, tr, hi, ms, nl, sv, da, fi, pl, cs, fil, fa, el, ro, hu, mk. Use `--backend qwen -l auto` for per-chunk automatic language detection; JSON contains detected_languages for each nonempty chunk and the top-level language is a single code, mixed, or und (unknown). TXT also shows chunk language labels. Auto backend routing is unchanged; non-Chinese inputs do not automatically select Qwen. Qwen does not provide word alignment or diarization. Use explicit `--backend qwen` for resumable Qwen checkpoints; automatic checkpoint requests retain Cohere for backward compatibility.
 
 ### Optional Qwen silence gating
 
@@ -71,7 +71,7 @@ video2transcript recording.wav --checkpoint-dir runs/recording -o transcript.txt
 
 Cohere and Qwen use 30-second audio chunks and preserves decoded text. Ordinary output timestamps are chunk ranges, not speech boundaries. Cohere’s optional JSON word/character alignment uses the native alignment heads and records unaligned words and alignment errors. The text output does not include word-level alignment. A checkpoint directory retains a manifest, per-chunk JSONL and progress status; rerunning the same command resumes completed chunks without re-inference. Use distinct directories for different recordings/configurations, and do not run two writers against one checkpoint.
 
-Explicit Whisper model, CPU, auto language detection, custom compute precision and diarization select Whisper in auto mode. Whisper defaults to Small, FP16 on CUDA or INT8 on CPU. GPU index is relative to CUDA_VISIBLE_DEVICES. Explicit Cohere supports ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh. Fine-grained speaker attribution remains Whisper-only.
+Explicit Whisper model, CPU, auto language detection, custom compute precision and diarization select Whisper in auto mode. Whisper defaults to Small, FP16 on CUDA or INT8 on CPU. GPU index is relative to CUDA_VISIBLE_DEVICES. Explicit Cohere supports ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh. Speaker attribution remains Whisper-only.
 
 The tool outputs timestamped UTF-8 text or structured JSON. Downloaded temporary audio is removed on exit. No API key or cloud transcription service is required. Video URLs still require internet access. Only access media you have permission to download and transcribe. Site restrictions, unavailable captions, rate limits and extractor changes can cause failures. ASR output can contain recognition errors; verify important quotes and numbers.
 
@@ -88,6 +88,19 @@ Fallback is used only for Reddit access-denial download errors, never for ASR fa
 
 ## Optional speaker diarization
 
+Nemotron 3 Diarization is the default for `--diarize` on CUDA. Install its isolated runtime under the same user as the CLI:
+
+```bash
+PYTHON=python ./setup-nemotron.sh
+video2transcript recording.wav -l en --diarize --format json
+```
+
+The setup inherits the parent CUDA-enabled PyTorch and faster-whisper stack. The tested stack is PyTorch 2.8.0+cu129, with compatible torchvision and torchaudio installed in the Nemotron runtime. The pinned model revision is downloaded on first use; cached models work offline. Set `VIDEO2TRANSCRIPT_NEMOTRON_PYTHON` to override the runtime interpreter. Both Whisper and Nemotron use the same requested CUDA device, default 0. Nemotron runs in FP32 in a separate process that exits before ASR loads, releasing its GPU resources. It supports up to eight anonymous speakers.
+
+Diarization does not change the ASR decoding settings or transcript text. Speaker labels are assigned to intact Whisper segments by time overlap. A competing speaker covering at least 35% of the segment produces AMBIGUOUS; less than 50% coverage by the best speaker produces UNKNOWN. JSON includes raw speaker turns, backend name and model revision in the method field. These are estimates, not verified identities; diarization does not improve ASR word error rate by itself. Explicit Qwen and Cohere remain incompatible with diarization because their ordinary timestamps are coarse chunk ranges. Missing Nemotron runtime or CUDA fails explicitly, without switching to CPU or another model.
+
+### Legacy CPU diarization (sherpa-onnx)
+
 Install the extra and download the two pretrained models from the official sherpa-onnx releases:
 
 ```bash
@@ -100,11 +113,11 @@ curl -fL -o embedding.onnx https://github.com/k2-fsa/sherpa-onnx/releases/downlo
 ```
 
 ```bash
-video2transcript "VIDEO_URL" --diarize -l auto -o transcript.txt
+video2transcript "VIDEO_URL" --diarize --diarization-backend sherpa -l auto -o transcript.txt
 video2transcript "VIDEO_URL" --diarize --num-speakers 3 --format json -o transcript.json
 ```
 
-Diarization uses local CPU inference with sherpa-onnx and word-level Faster-Whisper timestamps. It forces audio transcription even when captions exist. Use `--diarization-models` to specify another model directory, and `--speaker-threshold` to tune automatic clustering (default 0.9). With `-l auto`, multilingual ASR is enabled in diarization mode. Speaker IDs are anonymous and local to each recording; they are not personal identities or inferred roles. Words with no matching speech turn or competing assignments are marked UNKNOWN or AMBIGUOUS. JSON also includes the original diarization turns, which may overlap. Speaker counts and assignments are estimates, especially for noisy or edited recordings. In a four-speaker reference clip, threshold 0.9 produced four clusters; a noisy bodycam compilation still over-clustered. Use a known speaker count when available, and do not treat cluster count as ground truth. No audio or embeddings are uploaded by the diarization pipeline.
+The legacy backend uses local CPU inference with sherpa-onnx and word-level Faster-Whisper timestamps. It forces audio transcription even when captions exist. Legacy options `--num-speakers`, `--speaker-threshold` or `--diarization-models` select sherpa unless a conflicting backend is explicitly requested. Use `--diarization-models` to specify another model directory, and `--speaker-threshold` to tune automatic clustering (default 0.9). With `-l auto`, multilingual ASR is enabled in diarization mode. Speaker IDs are anonymous and local to each recording; they are not personal identities or inferred roles. Words with no matching speech turn or competing assignments are marked UNKNOWN or AMBIGUOUS. JSON also includes the original diarization turns, which may overlap. Speaker counts and assignments are estimates, especially for noisy or edited recordings. In a four-speaker reference clip, threshold 0.9 produced four clusters; a noisy bodycam compilation still over-clustered. Use a known speaker count when available, and do not treat cluster count as ground truth. No audio or embeddings are uploaded by the diarization pipeline.
 
 ## Tests
 
